@@ -1,0 +1,246 @@
+version: "3.9"
+
+# ── Common AWS environment block ───────────────────────────────────────────────
+x-aws-env: &aws-env
+  AWS_ACCESS_KEY_ID:     ${AWS_ACCESS_KEY_ID:-your-access-key}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-your-secret-key}
+  AWS_REGION:            ${AWS_REGION:-ap-south-1}
+
+services:
+
+  # ── Infrastructure ─────────────────────────────────────────────────────────
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: hms_rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"       # RabbitMQ management UI
+    environment:
+      RABBITMQ_DEFAULT_USER: hms
+      RABBITMQ_DEFAULT_PASS: hmspass
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: hms_redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+
+  # ── Databases — one MySQL instance per service ─────────────────────────────
+
+  users_db:
+    image: mysql:8.0
+    container_name: hms_users_db
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE:      users_db
+    ports:
+      - "3307:3306"
+    volumes:
+      - users_db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      retries: 5
+
+  patients_db:
+    image: mysql:8.0
+    container_name: hms_patients_db
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE:      patients_db
+    ports:
+      - "3308:3306"
+    volumes:
+      - patients_db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      retries: 5
+
+  staff_db:
+    image: mysql:8.0
+    container_name: hms_staff_db
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE:      staff_db
+    ports:
+      - "3309:3306"
+    volumes:
+      - staff_db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      retries: 5
+
+  appointments_db:
+    image: mysql:8.0
+    container_name: hms_appointments_db
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE:      appointments_db
+    ports:
+      - "3310:3306"
+    volumes:
+      - appointments_db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      retries: 5
+
+  payments_db:
+    image: mysql:8.0
+    container_name: hms_payments_db
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE:      payments_db
+    ports:
+      - "3311:3306"
+    volumes:
+      - payments_db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      retries: 5
+
+  # ── Microservices ──────────────────────────────────────────────────────────
+
+  # FastAPI — JWT auth, bcrypt, token issuance
+  user_service:
+    build: ./services/user_service
+    container_name: hms_user_service
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
+    ports:
+      - "8001:8001"
+    env_file: ./services/user_service/.env
+    depends_on:
+      users_db:
+        condition: service_healthy
+
+  # Django + DRF — patient records, S3 docs, SNS alerts, SES emails, Pandas CSV
+  patient_service:
+    build: ./services/patient_service
+    container_name: hms_patient_service
+    command: >
+      sh -c "python manage.py migrate &&
+             python manage.py collectstatic --noinput &&
+             gunicorn config.wsgi:application --bind 0.0.0.0:8002 --workers 3"
+    ports:
+      - "8002:8002"
+    env_file: ./services/patient_service/.env
+    environment:
+      <<: *aws-env
+      AWS_S3_BUCKET:          ${AWS_S3_BUCKET_PATIENTS:-presbyterian-hms-patients}
+      AWS_SES_SENDER:         ${AWS_SES_SENDER:-noreply@hms.presbyterian.com}
+      AWS_SNS_CRITICAL_TOPIC: ${AWS_SNS_CRITICAL_TOPIC:-}
+    depends_on:
+      patients_db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  # Django + DRF — staff, schedules, slots, S3 photos, CloudWatch metrics, Pandas
+  staff_service:
+    build: ./services/staff_service
+    container_name: hms_staff_service
+    command: >
+      sh -c "python manage.py migrate &&
+             python manage.py collectstatic --noinput &&
+             gunicorn config.wsgi:application --bind 0.0.0.0:8003 --workers 3"
+    ports:
+      - "8003:8003"
+    env_file: ./services/staff_service/.env
+    environment:
+      <<: *aws-env
+      AWS_S3_BUCKET: ${AWS_S3_BUCKET_STAFF:-presbyterian-hms-staff}
+    depends_on:
+      staff_db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  # FastAPI — booking, Redis slot lock, SNS reminders, SQS DLQ
+  appointment_service:
+    build: ./services/appointment_service
+    container_name: hms_appointment_service
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8004 --reload
+    ports:
+      - "8004:8004"
+    env_file: ./services/appointment_service/.env
+    environment:
+      <<: *aws-env
+      AWS_SQS_DLQ_URL:             ${AWS_SQS_DLQ_URL:-}
+      AWS_SNS_APPOINTMENT_TOPIC:   ${AWS_SNS_APPOINTMENT_TOPIC:-}
+    depends_on:
+      appointments_db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  # FastAPI — invoices, payments, refunds, SES emails, S3 receipts, CloudWatch, Pandas
+  payment_service:
+    build: ./services/payment_service
+    container_name: hms_payment_service
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8005 --reload
+    ports:
+      - "8005:8005"
+    env_file: ./services/payment_service/.env
+    environment:
+      <<: *aws-env
+      AWS_S3_BUCKET:  ${AWS_S3_BUCKET_PAYMENTS:-presbyterian-hms-payments}
+      AWS_SES_SENDER: ${AWS_SES_SENDER_BILLING:-billing@hms.presbyterian.com}
+    depends_on:
+      payments_db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  # FastAPI — Pandas+NumPy analytics, S3 reports, Lambda trigger, CloudWatch metrics
+  report_service:
+    build: ./services/report_service
+    container_name: hms_report_service
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8006 --reload
+    ports:
+      - "8006:8006"
+    env_file: ./services/report_service/.env
+    environment:
+      <<: *aws-env
+      AWS_S3_BUCKET:        ${AWS_S3_BUCKET_REPORTS:-presbyterian-hms-reports}
+      AWS_LAMBDA_FUNCTION:  ${AWS_LAMBDA_FUNCTION:-hms-report-generator}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  # FastAPI — single entry point, JWT decode, RBAC, rate limiting, health aggregation
+  api_gateway:
+    build: ./api_gateway
+    container_name: hms_api_gateway
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+    env_file: ./api_gateway/.env
+    depends_on:
+      - user_service
+      - patient_service
+      - staff_service
+      - appointment_service
+      - payment_service
+      - report_service
+
+volumes:
+  redis_data:
+  users_db_data:
+  patients_db_data:
+  staff_db_data:
+  appointments_db_data:
+  payments_db_data:
